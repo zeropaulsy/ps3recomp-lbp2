@@ -81,8 +81,40 @@ static void* ev_poll(void*) {
     }
     return nullptr;
 }
+/* 2e. The in-play freeze (2026-11-27): the post-effect filter (overlay 228) DMAs a 16 KB row table
+ *     from LBP2_TABLE_EA (default 0x1438E800, inside the MLAA copy at 0x14300000) and loops forever
+ *     when it holds pixels. Its state is recorded as kind 9 (only when it changed): b = words whose
+ *     top byte is 0xFF (pixels: ~4096) << 16 | zero odd bytes (row ends). Checked at each gate
+ *     release and after each event the runtime reports through lbp2_ev_add: 6 = an
+ *     RSX_ENGINE_XFER_SHADOW copy stored to guest memory late, 7 = a 2D copy out of a surface
+ *     (bit 31 = held on the GPU), 8 = an SPU DMA write into a SPU_WRITE_WATCH range. */
+static uint32_t tbl_ea() {
+    static uint32_t ea = 1;
+    if (ea == 1) { const char* e = getenv("LBP2_TABLE_EA"); ea = e && *e ? (uint32_t)strtoul(e, nullptr, 16) : 0x1438E800u; }
+    return ea;
+}
+static uint32_t tbl_sig() {
+    const uint32_t ea = tbl_ea();
+    if (!vm_base || ea < 0x10000u || ea >= 0x40000000u) return 0xFFFFFFFFu;
+    uint32_t nff = 0, nz = 0;
+    for (uint32_t o = 0; o < 0x4000u; o += 4) {
+        const uint8_t* q = vm_base + ea + o;
+        nff += q[0] == 0xFF; nz += (q[1] == 0) + (q[3] == 0);
+    }
+    return nff << 16 | (nz > 0xFFFFu ? 0xFFFFu : nz);
+}
+static void tbl_note() {
+    static uint32_t last = 0xFFFFFFFEu;
+    const uint32_t v = tbl_sig();
+    if (v != __atomic_exchange_n(&last, v, __ATOMIC_RELAXED)) ev_add(9, tbl_ea(), v);
+}
+extern "C" void lbp2_ev_add(uint32_t kind, uint32_t a, uint32_t b) {
+    if (!g_ev_on) return;
+    ev_add(kind, a, b);
+    tbl_note();
+}
 static void ev_dump() {
-    const uint32_t n = g_ev_n, cnt = n < 160u ? n : 160u;
+    const uint32_t n = g_ev_n, cnt = n < 400u ? n : 400u;
     if (!cnt) return;
     const uint64_t t_end = g_ev[(n - 1) & 1023u].us;
     fprintf(stderr, "[lbp2-stall] last %u events (ms before the newest; g1/g2 = gate count, L = label):\n", cnt);
@@ -99,6 +131,19 @@ static void ev_dump() {
         else if (e.kind == 3 || e.kind == 4)
             fprintf(stderr, "[lbp2-stall]   -%8.3f arm %s g%u (gate %u) lr %08X\n", ms, e.kind == 3 ? "enter" : "done ",
                     e.a & 0xFF, (e.a >> 8) & 0xFFFF, e.b);
+        else if (e.kind == 6)
+            fprintf(stderr, "[lbp2-stall]   -%8.3f RSX shadow STORE %u:%07X %ux%u (%s)\n", ms, e.a >> 28, e.a & 0x0FFFFFFF,
+                    (e.b >> 14) & 0x3FFF, e.b & 0x3FFF, (e.b >> 28) == 1 ? "not copied again this frame" :
+                    (e.b >> 28) == 2 ? "read or overwritten" : (e.b >> 28) == 4 ? "DROPPED, not stored" : "overlapped by a new copy");
+        else if (e.kind == 7)
+            fprintf(stderr, "[lbp2-stall]   -%8.3f RSX copy out -> %u:%07X %ux%u %s\n", ms, e.a >> 28, e.a & 0x0FFFFFFF,
+                    (e.b >> 14) & 0x3FFF, e.b & 0x3FFF, (e.b >> 31) ? "held on GPU" : "written now");
+        else if (e.kind == 8)
+            fprintf(stderr, "[lbp2-stall]   -%8.3f SPU put ea %08X size %X ovl %u wid %u\n", ms, e.a, e.b & 0x1FFFF,
+                    e.b >> 22, (e.b >> 17) & 0x1F);
+        else if (e.kind == 9)
+            fprintf(stderr, "[lbp2-stall]   -%8.3f table %08X: %u pixel words, %u row ends%s\n", ms, e.a, e.b >> 16,
+                    e.b & 0xFFFF, e.b == 0xFFFFFFFFu ? " (unmapped)" : "");
         else
             fprintf(stderr, "[lbp2-stall]   -%8.3f release g%u flag %u list %u (gate %u) lr %08X\n", ms, e.a & 0xFF,
                     (e.a >> 8) & 0xF, (e.a >> 12) & 0xFF, e.a >> 20, e.b);
@@ -518,6 +563,10 @@ extern "C" void __wrap_ppu_sysprx_register(void) {
          * readback each frame, +4.2% fps, runs xs-on/off 2026-11-15). Set it to 0 to compare. */
         if (!getenv("RSX_ENGINE_XFER_SHADOW")) setenv("RSX_ENGINE_XFER_SHADOW", "1", 1);
     }
+    /* No PlayStation Eye by default, like most consoles: with the runtime's virtual camera
+     * attached, the popit's camera feed shows its test pattern (user, 2026-11-29: "have it
+     * off"). PS3_CAMERA=1 attaches it again. */
+    if (!getenv("PS3_CAMERA")) setenv("PS3_CAMERA", "0", 1);
     if (getenv("LBP2_NO_KB"))
         ps3_hle_register_ctx(0x2F1774D5u, "cellKbGetInfo (lbp2: no keyboard)", kb_getinfo_none);
     if (cellKbGetData)
@@ -553,6 +602,10 @@ static void stall_dump(unsigned t, const char* cur) {
             be32(0x200004E0u), be32(0x200004F0u), be32(0x20000500u), be32(0x20000580u));
     if (cellSpurs_debug_dump) cellSpurs_debug_dump("lbp2-stall");
     ev_dump();
+    { const uint32_t v = tbl_sig(), ea = tbl_ea();
+      fprintf(stderr, "[lbp2-stall] table %08X now: %u pixel words, %u row ends; first words", ea, v >> 16, v & 0xFFFF);
+      for (uint32_t k = 0; k < 8 && v != 0xFFFFFFFFu; k++) fprintf(stderr, " %08X", be32(ea + 0x840u + 4 * k));
+      fputc('\n', stderr); }
     /* The Wws job list main drains at 0x5EBE84 (*(TOC2+0x2F9C) -> list object -> line, TOC2 = 0xC75A98): per row
      * {hw0 publish, hw1 claim, hw2..hw7 per-SPU in flight}, headers {u16, u16 cmd, u32 arg} at
      * *(line+0x30+4*row); cmd 2 = wait until the u16 at arg is 0 (dependency {u16 count, u8 wid,
@@ -575,6 +628,15 @@ static void stall_dump(unsigned t, const char* cur) {
                 fprintf(stderr, "[lbp2-stall]     [%03X] %08X %08X", i, w0, arg);
                 if ((w0 & 0xFFFF) == 2 && guest_ok(arg) && arg < 0x40000000u) fprintf(stderr, " dep %08X", be32(arg & ~3u));
                 fputc('\n', stderr);
+                /* a job (type 1): its descriptor, which names the dependency it decrements (2026-11-27:
+                 * the in-play freeze parked on a wait whose job had run, count still 1) */
+                if ((w0 & 0xFFFF) == 1 && guest_ok(arg) && arg < 0x40000000u) {
+                    fprintf(stderr, "[lbp2-stall]       job %08X:", arg);
+                    /* header bits 16-31 = descriptor size in bytes (0xA0 for the post-effect jobs) */
+                    const int nw = (int)((w0 >> 16) >= 0x40u && (w0 >> 16) <= 0x100u ? (w0 >> 16) / 4 : 16u);
+                    for (int k = 0; k < nw; k++) fprintf(stderr, " %08X", be32(arg + 4 * k));
+                    fputc('\n', stderr);
+                }
             }
         }
     };
@@ -922,6 +984,101 @@ extern "C" void __real__Z13func_005EBBC8P11ppu_context(ppu_context* c);
 extern "C" void __wrap__Z13func_005EBBC8P11ppu_context(ppu_context* c) {
     const uint32_t g = (uint32_t)(c->gpr[4] >> 32), flag = ((uint32_t)c->gpr[4] >> 16) & 0xFF;
     const uint32_t li = (uint32_t)c->gpr[3], lr = (uint32_t)c->lr;
-    if (g_ev_on && flag) ev_add(5, (g & 0xFF) | 1u << 8 | (li & 0xFF) << 12 | (gate_u16(g) & 0xFFF) << 20, lr);
+    if (g_ev_on && flag) { ev_add(5, (g & 0xFF) | 1u << 8 | (li & 0xFF) << 12 | (gate_u16(g) & 0xFFF) << 20, lr); tbl_note(); }
     __real__Z13func_005EBBC8P11ppu_context(c);
+}
+
+/* 17. LBP2_DEP_ADD (default 1; 0 = the game's plain store): the dependency-count writer 0x5E7D68
+ *     (r3 job-list object, r4 ready byte, r5 count, r6 = push the wait header) takes the next entry
+ *     of the current dependency struct (*(*(r2+0x2F5C)) + n*4, n at *(r2+0x2F60)), stores
+ *     {count, wid, ready}, pushes "wait until count == 0" into the list (0x72B848) and n++.
+ *     The jobs that decrement the entry were pushed BEFORE this call. The game relies on the job-list
+ *     gate staying closed until it has written every count; the gate opens when the RSX reaches the
+ *     frame's GCM user command, which on the console is most of a frame later. Here the RSX gets
+ *     there ~4 ms after the gate is armed, while main is still writing counts (135 entries in one
+ *     frame), so a job can run and decrement its entry before the count is stored: 0 -> 0xFFFF (the
+ *     SPU decrement has no underflow check), then the plain store overwrites it with the full
+ *     count, which can then never reach 0. The list stops on that entry, main blocks pushing into
+ *     the full list, the RSX waits for the label: the in-play freeze of 2026-11-26 (wid 10's list
+ *     parked on entry 38 of struct 1 at count 1). This runs the same steps with the count ADDED to
+ *     the entry under the lock-line lock (an early decrement is kept: 0xFFFF + 1 = 0), before the
+ *     wait header is pushed. Called instead of func_005E7D68 at its call sites (patch_stubs.py
+ *     redirects them; they are in the same translation unit, so --wrap cannot). */
+void func_005E7D68(ppu_context* ctx);
+void func_0072B848(ppu_context* ctx);
+static int g_dep_add = -1;
+static unsigned g_dep_early;
+void lbp2_dep_set(ppu_context* c) {
+    if (g_dep_add < 0) {
+        const char* e = getenv("LBP2_DEP_ADD");
+        g_dep_add = !(e && *e == '0');
+        fprintf(stderr, "[lbp2-local] LBP2_DEP_ADD=%d: dependency counts %s\n", g_dep_add,
+                g_dep_add ? "added (early decrements kept)" : "stored (game order)");
+    }
+    const uint32_t toc = (uint32_t)c->gpr[2];
+    const uint32_t nptr = be32(toc + 0x2F60u), bptr = be32(toc + 0x2F5Cu);
+    if (!guest_ok(nptr) || !guest_ok(bptr)) { func_005E7D68(c); return; }
+    const uint32_t obj = (uint32_t)c->gpr[3], n = be32(nptr);
+    const uint32_t ent = be32(bptr) + n * 4u;
+    const uint32_t cnt = (uint32_t)c->gpr[5] & 0xFFFF;
+    if (!guest_ok(ent) || !guest_ok(obj)) { func_005E7D68(c); return; }
+    {   /* LBP2_DEP_STAT=1: every 10 s, calls per call site (lr) and how many stored a real count */
+        static int st = -1; static unsigned long long t0; static unsigned calls[16], real[16], early[16];
+        static uint32_t lrs[16];
+        if (st < 0) st = getenv("LBP2_DEP_STAT") ? 1 : 0;
+        if (st) {
+            const uint32_t l = (uint32_t)c->lr; int i = 0;
+            while (i < 16 && lrs[i] && lrs[i] != l) i++;
+            if (i < 16) { lrs[i] = l; calls[i]++; if (cnt != 0xFFFE) real[i]++;
+                          if (vm_base[ent] | vm_base[ent + 1]) early[i]++; }
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            const unsigned long long now = ts.tv_sec * 1000ull + ts.tv_nsec / 1000000;
+            if (!t0) t0 = now;
+            if (now - t0 >= 10000) {
+                t0 = now;
+                for (int k = 0; k < 16 && lrs[k]; k++) {
+                    fprintf(stderr, "[lbp2-depstat] lr 0x%08X calls %u real-count %u nonzero-before %u\n",
+                            lrs[k], calls[k], real[k], early[k]);
+                    calls[k] = real[k] = early[k] = 0;
+                }
+            }
+        }
+    }
+    {   /* LBP2_DEP_DELAY_US=<n> (test only): wait before the count is written, widening the race */
+        static int dly = -1;
+        if (dly < 0) { const char* e = getenv("LBP2_DEP_DELAY_US"); dly = e ? atoi(e) : 0; }
+        if (dly > 0) usleep((useconds_t)dly);
+    }
+    if (!g_dep_add) {   /* game order, but say when it is about to lose a decrement */
+        const uint32_t old = (uint32_t)vm_base[ent] << 8 | vm_base[ent + 1];
+        if (old && g_dep_early++ < 50)
+            fprintf(stderr, "[lbp2-dep] entry 0x%08X (n %u) holds 0x%04X before its count %u is stored "
+                    "(LBP2_DEP_ADD=0: lost)\n", ent, n, old, cnt);
+        func_005E7D68(c);
+        return;
+    }
+    const uint32_t lr = (uint32_t)c->lr, r4 = (uint32_t)c->gpr[4], push = (uint32_t)c->gpr[6];
+    coh_store_be(ent + 3, r4 & 0xFF, 1);              /* ready */
+    coh_store_be(ent + 2, be32(obj + 8) & 0xFF, 1);   /* wid */
+    spu_lockline_lock();                              /* count += cnt, against the SPU's PUTLLC */
+    const uint32_t old = (uint32_t)vm_base[ent] << 8 | vm_base[ent + 1];
+    const uint32_t v = (old + cnt) & 0xFFFF;
+    vm_base[ent] = (uint8_t)(v >> 8); vm_base[ent + 1] = (uint8_t)v;
+    if (spu_coh_is_reserved(ent)) spu_coh_notify_write(ent);
+    spu_lockline_unlock();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (old && g_dep_early++ < 50)
+        fprintf(stderr, "[lbp2-dep] entry 0x%08X (n %u): 0x%04X already there, count %u -> 0x%04X "
+                "(%s)\n", ent, n, old, cnt, v, old >= 0x8000 ? "early decrement kept" : "leftover?");
+    if (push) {   /* 0x72B848(r3 = scratch at sp+0x70 of this frame, r4 = list object, r5 = entry) */
+        const uint64_t sp = c->gpr[1], nsp = sp - 0x90;
+        for (int i = 0; i < 8; i++) vm_base[(uint32_t)nsp + i] = (uint8_t)(sp >> (56 - 8 * i));
+        c->gpr[1] = nsp; c->gpr[3] = nsp + 0x70; c->gpr[4] = obj; c->gpr[5] = ent;
+        c->lr = 0x005E7DCCu;
+        func_0072B848(c); drain_trampoline(c);
+        c->gpr[1] = sp;
+    }
+    const uint32_t n2 = be32(nptr) + 1;
+    for (int i = 0; i < 4; i++) vm_base[nptr + i] = (uint8_t)(n2 >> (24 - 8 * i));
+    c->gpr[3] = ent; c->gpr[9] = n2; c->lr = lr;
 }
