@@ -37,8 +37,10 @@ if [ -z "$LBP2_NO_DEFAULT_ENV" ]; then
   : "${SPU_DMA_DEFER=1}"               # SPU GETs copied at the next channel op, sources prefetched: MAIN lane -2.5% (=0 off)
   : "${PS3RECOMP_SPIRV_CACHE=$W/cache/spirv}"  # Vulkan build: keep translated shaders; a new one costs the RSX thread 10-14 ms (="" off)
   [ -n "$PS3RECOMP_SPIRV_CACHE" ] && mkdir -p "$PS3RECOMP_SPIRV_CACHE"
+  : "${PS3RECOMP_VK_PIPELINE_CACHE=$W/cache/vk_pipeline_cache.bin}"  # Vulkan build: driver pipelines kept across runs (="" off)
   export PAD_SCRIPT LBP2_SKIP_INTRO PAD_KEYBOARD PS3RECOMP_ESC_QUIT SPU_INTERP_UNLIFTED SPU_DMA_REPEAT_EXEMPT SPU_WWS_PM_IMAGE GCM_USER_QUEUE \
          GCM_FIFO_SEGMENT GCM_SEMA_ACQUIRE GCM_SEMA_ACQUIRE_MS CELL_FIBER_RUN_RETURNS \
          PS3RECOMP_VK_GUEST_PROGRAMS SPU_MFC_LOOKUP_CACHE VK_DRAW_BATCH LBP2_FIFO_SPIN_MAX \
-         SPU_FLOAT_RZ LBP2_RSX_POLL_US LBP2_NO_MLAA LBP2_NO_RASTER SPU_DMA_DEFER PS3RECOMP_SPIRV_CACHE
+         SPU_FLOAT_RZ LBP2_RSX_POLL_US LBP2_NO_MLAA LBP2_NO_RASTER SPU_DMA_DEFER PS3RECOMP_SPIRV_CACHE \
+         PS3RECOMP_VK_PIPELINE_CACHE
 fi
